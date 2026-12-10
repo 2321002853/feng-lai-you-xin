@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,9 +59,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -74,18 +79,27 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -333,7 +347,6 @@ private fun SeasonalRuleHomeScreen(
                         }
                     }
 
-                    // Action Zone (Interactive Tactile Tiles + 1-Tap Swap)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -344,59 +357,109 @@ private fun SeasonalRuleHomeScreen(
                                 step = "02",
                                 title = stringResource(R.string.flow_then),
                             )
-                            AnimatedVisibility(visible = selectedActions.size >= 2) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            onActionsChange(selectedActions.reversed())
-                                        },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_swap),
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.swap_order),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                }
+                            if (selectedActions.size >= 2) {
+                                Text(
+                                    text = stringResource(R.string.drag_to_reorder),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
 
                         val orderedActions = readSleepActions(selectedActions.joinToString(","))
                         val allActions = orderedActions + (SleepAction.entries - orderedActions.toSet())
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
+                        val rowCenters = remember { mutableMapOf<String, Float>() }
+                        val currentOnActionsChange by rememberUpdatedState(onActionsChange)
+                        val moveUp = stringResource(R.string.move_up)
+                        val moveDown = stringResource(R.string.move_down)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             allActions.forEach { action ->
-                                val selectedIndex = selectedActions.indexOf(action.key)
-                                InteractiveActionTile(
-                                    action = action,
-                                    selectedIndex = selectedIndex,
-                                    onToggle = {
-                                        val next = if (selectedIndex >= 0) {
-                                            selectedActions - action.key
-                                        } else {
-                                            selectedActions + action.key
+                                key(action.key) {
+                                    val selectedIndex = selectedActions.indexOf(action.key)
+                                    val canReorder = selectedIndex >= 0 && selectedActions.size >= 2
+                                    var isDragging by remember { mutableStateOf(false) }
+                                    var dragOffset by remember { mutableFloatStateOf(0f) }
+                                    val moveTo = { targetIndex: Int ->
+                                        if (targetIndex != selectedIndex) {
+                                            currentOnActionsChange(selectedActions.toMutableList().apply {
+                                                add(targetIndex, removeAt(selectedIndex))
+                                            })
                                         }
-                                        onActionsChange(next)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
+                                    }
+                                    val reorderModifier = if (canReorder) {
+                                        Modifier
+                                            .onGloballyPositioned { coordinates ->
+                                                rowCenters[action.key] =
+                                                    coordinates.positionInParent().y + coordinates.size.height / 2f
+                                            }
+                                            .semantics {
+                                                customActions = buildList {
+                                                    if (selectedIndex > 0) {
+                                                        add(CustomAccessibilityAction(moveUp) {
+                                                            moveTo(selectedIndex - 1)
+                                                            true
+                                                        })
+                                                    }
+                                                    if (selectedIndex < selectedActions.lastIndex) {
+                                                        add(CustomAccessibilityAction(moveDown) {
+                                                            moveTo(selectedIndex + 1)
+                                                            true
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                            .pointerInput(selectedActions) {
+                                                try {
+                                                    detectDragGesturesAfterLongPress(
+                                                        onDragStart = { isDragging = true },
+                                                        onDragEnd = {
+                                                            val draggedCenter = rowCenters.getValue(action.key) + dragOffset
+                                                            val targetIndex = selectedActions.indices.minBy { index ->
+                                                                abs(rowCenters.getValue(selectedActions[index]) - draggedCenter)
+                                                            }
+                                                            dragOffset = 0f
+                                                            isDragging = false
+                                                            moveTo(targetIndex)
+                                                        },
+                                                        onDragCancel = {
+                                                            dragOffset = 0f
+                                                            isDragging = false
+                                                        },
+                                                        onDrag = { change, amount ->
+                                                            change.consume()
+                                                            dragOffset += amount.y
+                                                        },
+                                                    )
+                                                } finally {
+                                                    dragOffset = 0f
+                                                    isDragging = false
+                                                }
+                                            }
+                                    } else {
+                                        Modifier
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .zIndex(if (isDragging) 1f else 0f)
+                                            .then(reorderModifier),
+                                    ) {
+                                        InteractiveActionTile(
+                                            action = action,
+                                            selectedIndex = selectedIndex,
+                                            onToggle = {
+                                                val next = if (selectedIndex >= 0) {
+                                                    selectedActions - action.key
+                                                } else {
+                                                    selectedActions + action.key
+                                                }
+                                                onActionsChange(next)
+                                            },
+                                            modifier = Modifier.graphicsLayer { translationY = dragOffset },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -494,61 +557,35 @@ private fun InteractiveActionTile(
             .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 12.dp, bottomEnd = 26.dp, bottomStart = 12.dp))
             .clickable(onClick = onToggle),
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isSelected) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        painter = painterResource(actionIcon),
-                        contentDescription = null,
-                        tint = if (isSelected) MaterialTheme.colorScheme.primary else contentColor,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (isSelected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                ) {
-                    Text(
-                        text = if (isSelected) {
-                            stringResource(R.string.action_step, selectedIndex + 1)
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                         } else {
-                            stringResource(R.string.action_disabled)
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else contentColor,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                    )
-                }
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(actionIcon),
+                    contentDescription = null,
+                    tint = if (isSelected) MaterialTheme.colorScheme.primary else contentColor,
+                    modifier = Modifier.size(20.dp),
+                )
             }
 
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(action.label),
                     style = MaterialTheme.typography.titleSmall,
@@ -560,6 +597,27 @@ private fun InteractiveActionTile(
                     text = stringResource(R.string.tap_to_toggle),
                     style = MaterialTheme.typography.labelSmall,
                     color = contentColor.copy(alpha = 0.75f),
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+            ) {
+                Text(
+                    text = if (isSelected) {
+                        stringResource(R.string.action_step, selectedIndex + 1)
+                    } else {
+                        stringResource(R.string.action_disabled)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else contentColor,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
         }
